@@ -289,6 +289,7 @@ French voices (`--voice`, paths relative to the [`kyutai/tts-voices`](https://hu
    - ✅ upgrade to the latest crates (Rust 1.92; candle stays on 0.9 for moshi, hf-hub on 0.4);
    - tests on Linux and macOS;
    - ✅ per-OS packages: MSI (Windows), DMG (macOS), archive (Linux), attached to each release.
+6. 💡 **One voice per window**: F9 picks the voice from the foreground window, among 3 or 4 voices chosen by the user, to tell several threads apart by ear. See [docs/voice-per-window.md](docs/voice-per-window.md) (in French).
 
 ## Development
 

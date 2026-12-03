@@ -287,6 +287,7 @@ Voix françaises (option `--voice`, chemins relatifs au dépôt [`kyutai/tts-voi
    - ✅ mise à jour vers les dernières crates (Rust 1.92 ; candle reste en 0.9 pour moshi, hf-hub en 0.4) ;
    - tests sous Linux et macOS ;
    - ✅ paquets par OS : MSI (Windows), DMG (macOS), archive (Linux), joints à chaque release.
+6. 💡 **Une voix par fenêtre** : F9 choisit la voix d'après la fenêtre au premier plan, parmi 3 ou 4 voix choisies par l'utilisateur, pour distinguer plusieurs fils à l'oreille. Voir [docs/voice-per-window.md](docs/voice-per-window.md).
 
 ## Développement
 
