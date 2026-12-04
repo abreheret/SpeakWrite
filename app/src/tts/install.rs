@@ -7,7 +7,8 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 const RELEASE_TAG: &str = "v4.0.1";
-const VERSION: &str = "3.3.0";
+/// Also part of the names of exported voices: they belong to the models of this version.
+pub const VERSION: &str = "3.3.0";
 
 #[derive(Clone, Copy)]
 enum Archive {

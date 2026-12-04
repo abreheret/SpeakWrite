@@ -62,7 +62,8 @@ Organisation de `app/src` :
 | `language.rs` | Découpe le texte en suites de lignes d'une même langue. Les lignes courtes (titres) suivent la ligne longue d'après ; un texte indécidable prend la première langue |
 | `textnorm/` | Écriture en toutes lettres pour le français : nombres, heures, ordinaux, %, €, unités (m, s, km/h, m², °C…), lettres grecques, =, <, >, √, ~, abréviations (bcp, svp, Mme, c.-à-d., n°, Md€, H/M…), bordures de tableaux muettes (─, │, ┼), touches F1 à F24, dictionnaire de prononciation. Autres langues : Markdown et espaces seulement, leurs modèles lisent eux-mêmes les chiffres |
 | `tts/` | Interface `TtsEngine`, un moteur par langue démarré à la demande, moteur Pocket TTS, téléchargement vérifié du binaire, lecture du WAV en streaming |
-| `tray.rs` | Icône et menu (voix, langue, vitesse, MP3, dictée), reconstruit à chaque changement |
+| `tray.rs` | Icône et menu (voix, voix par fenêtre, langue, vitesse, MP3, dictée), reconstruit à chaque changement |
+| `window.rs` | Une voix par fenêtre : fenêtre au premier plan (NSWorkspace + Accessibilité sur macOS, Win32 sous Windows), clé stable malgré les titres qui bougent, attribution des voix |
 | `voices.rs` | Catalogue : voix fournies et enregistrements du dossier `voices/`, import d'un nouveau fichier, renommage |
 | `voiceprep.rs` | Prépare chaque enregistrement à cloner : mono, longues pauses raccourcies, les 25 s les plus parlées, filtre passe-haut, volume harmonisé, mise en cache. Pocket TTS prend sinon le fichier entier : 4 min ont mené à une allocation de 73 Go et à un plantage |
 | `stretch.rs` | Vitesse de lecture sans changer la hauteur de la voix : étirement temporel WSOLA en streaming, en Rust pur |
@@ -142,6 +143,7 @@ Le **menu de l'icône** règle tout, sans toucher au fichier de configuration :
   - « Ouvrir le dossier des voix ».
 
   Changer de voix redémarre les moteurs (environ 3 s), puis fait entendre un exemple.
+- **Une voix par fenêtre** : F9 lit avec la voix de la fenêtre au premier plan, pour reconnaître à l'oreille quel fil est lu. 3 ou 4 voix dans un ordre fixé, chacune choisie parmi les mêmes voix, avec un exemple. Chaque nouvelle fenêtre prend la voix suivante, puis la garde. « Oublier les fenêtres connues » réattribue les voix. La lecture depuis le menu garde la voix principale. Voir [docs/voice-per-window.md](docs/voice-per-window.md).
 - **Langue** : automatique (français et anglais, ligne par ligne), ou toujours la même. Appliquée tout de suite, avec un exemple.
 - **Vitesse** : de 0,8× à 2×, appliquée tout de suite, avec un exemple.
 - **Enregistrement MP3** :
@@ -171,7 +173,8 @@ Le fichier est commenté. Il règle :
 - l'enregistrement MP3 (`[recording]` : activation, dossier, débit de 32 à 160 kbit/s) ;
 - la dictée (`[dictation]` : touche, mode d'insertion, matériel, modèle) ;
 - la langue de lecture (`[pocket] language` : `"auto"` ou une langue fixe) et les langues reconnues en mode `"auto"` (`auto_languages`, français et anglais par défaut ; aussi allemand, espagnol, italien, portugais et néerlandais). Chaque langue fait tourner son propre modèle, 0,5 à 0,8 Go de mémoire ;
-- la voix.
+- la voix ;
+- une voix par fenêtre (`[window_voices]` : activation, liste des voix, et `assigned`, la voix de chaque fenêtre connue, rempli par l'app).
 
 Il contient aussi le dictionnaire de prononciation, dans la section `[pronunciation]`, appliqué aux textes en français.
 
@@ -192,6 +195,8 @@ speakwrite --roundtrip corpus.txt                        # idem avec son propre 
 SPEAKWRITE_ROUNDTRIP_WAV=dossier speakwrite --roundtrip  # enregistre aussi l'audio des phrases en échec
 SPEAKWRITE_SAY_WAV=sortie.wav speakwrite --say "..."     # enregistre aussi l'audio reçu (WAV)
 SPEAKWRITE_SAY_MP3=sortie.mp3 speakwrite --say "..."     # idem en MP3
+SPEAKWRITE_SAY_VOICE=charles speakwrite --say "..."      # lit avec une autre voix, comme une voix par fenêtre
+speakwrite --window                                      # affiche la fenêtre au premier plan et sa clé, toutes les 2 s
 SPEAKWRITE_LOG=debug speakwrite                          # journaux détaillés
 ```
 
@@ -287,7 +292,7 @@ Voix françaises (option `--voice`, chemins relatifs au dépôt [`kyutai/tts-voi
    - ✅ mise à jour vers les dernières crates (Rust 1.92 ; candle reste en 0.9 pour moshi, hf-hub en 0.4) ;
    - tests sous Linux et macOS ;
    - ✅ paquets par OS : MSI (Windows), DMG (macOS), archive (Linux), joints à chaque release.
-6. 💡 **Une voix par fenêtre** : F9 choisit la voix d'après la fenêtre au premier plan, parmi 3 ou 4 voix choisies par l'utilisateur, pour distinguer plusieurs fils à l'oreille. Voir [docs/voice-per-window.md](docs/voice-per-window.md).
+6. 🚧 **Une voix par fenêtre** : F9 choisit la voix d'après la fenêtre au premier plan, parmi 3 ou 4 voix choisies par l'utilisateur, pour distinguer plusieurs fils à l'oreille. macOS : fait ; Windows : écrit, pas encore testé ; Linux : à faire. Voir [docs/voice-per-window.md](docs/voice-per-window.md).
 
 ## Développement
 

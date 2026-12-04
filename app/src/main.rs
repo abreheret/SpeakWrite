@@ -21,6 +21,7 @@ mod tray;
 mod tts;
 mod voiceprep;
 mod voices;
+mod window;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -40,7 +41,7 @@ use tray_icon::menu::MenuEvent;
 use crate::audio::AudioOut;
 use crate::config::{Config, InsertMode, Paths, UiLanguage};
 use crate::dictation::{Dictation, DictationOptions, DictationStatus, SharedOptions};
-use crate::reader::{Reader, SharedLanguage, SharedRecording, SharedSpeed, Status};
+use crate::reader::{Reader, Shared, SharedLanguage, SharedRecording, SharedSpeed, SharedWindowVoices, Status};
 use crate::tray::{Action, MenuState, Tray};
 use crate::voices::VoiceEntry;
 
@@ -84,8 +85,28 @@ fn main() {
             let file = (args.len() > 1).then(|| PathBuf::from(args[1..].join(" ")));
             roundtrip::run(&paths, &load_config(&paths), file.as_deref())
         }
+        // The foreground window and its key, as voices per window see them, every 2 s.
+        Some("--window") => {
+            for _ in 0..10 {
+                // macOS updates the application in front through the main run loop.
+                #[cfg(target_os = "macos")]
+                core_foundation::runloop::CFRunLoop::run_in_mode(
+                    // SAFETY: a constant string of the framework.
+                    unsafe { core_foundation::runloop::kCFRunLoopDefaultMode },
+                    std::time::Duration::from_secs(2),
+                    false,
+                );
+                #[cfg(not(target_os = "macos"))]
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                match window::foreground() {
+                    Some(w) => println!("{:?} {:?} -> {}", w.app, w.title, w.key()),
+                    None => println!("unknown"),
+                }
+            }
+            Ok(())
+        }
         Some(other) => Err(anyhow::anyhow!(
-            "unknown argument {other} (use --say, --transcribe, --normalize or --roundtrip)"
+            "unknown argument {other} (use --say, --transcribe, --normalize, --roundtrip or --window)"
         )),
         None => run(paths, log_guard),
     };
@@ -148,7 +169,9 @@ fn say(paths: &Paths, text: &str) -> Result<()> {
         let spoken = normalizer.normalize(&segment.text, &segment.language);
         println!("[{}] {spoken}", segment.language);
         let engine = engines.get(&segment.language).expect("started above");
-        engine.synthesize(&spoken, &|| false, &mut |chunk| {
+        // SPEAKWRITE_SAY_VOICE=charles reads with another voice, as voices per window do.
+        let voice = std::env::var("SPEAKWRITE_SAY_VOICE").ok();
+        engine.synthesize(&spoken, voice.as_deref(), &|| false, &mut |chunk| {
             if let Some(chunk) = speed.process(chunk) {
                 play(chunk);
             }
@@ -288,6 +311,7 @@ struct App {
     dictation: Option<Dictation>,
     dictation_options: SharedOptions,
     recording: SharedRecording,
+    window_voices: SharedWindowVoices,
     last_recording: Option<PathBuf>,
     paused: bool,
     /// Read from the system at start-up: the autostart entry is the setting.
@@ -312,6 +336,7 @@ impl App {
             language: Arc::new(Mutex::new(config.pocket.language.clone())),
             dictation_options: Arc::new(Mutex::new(dictation_options(&config))),
             recording: Arc::new(Mutex::new(config.recording.clone())),
+            window_voices: Arc::new(Mutex::new(config.window_voices.clone())),
             last_recording: None,
             paused: false,
             autostart: autostart::is_enabled(),
@@ -346,6 +371,7 @@ impl App {
             hotkeys: &self.config.hotkeys,
             voice: &self.config.pocket.voice,
             user_voices: &self.user_voices,
+            window_voices: &self.config.window_voices,
             language: &self.config.pocket.language,
             auto_languages: &self.config.pocket.auto_languages,
             speed: self.config.playback.speed,
@@ -469,9 +495,12 @@ impl App {
             self.config.clone(),
             self.paths.clone(),
             self.audio.clone(),
-            self.speed.clone(),
-            self.recording.clone(),
-            self.language.clone(),
+            Shared {
+                speed: self.speed.clone(),
+                recording: self.recording.clone(),
+                language: self.language.clone(),
+                window_voices: self.window_voices.clone(),
+            },
             move |status| {
                 let _ = proxy.send_event(UserEvent::Status(status));
             },
@@ -512,9 +541,9 @@ impl App {
         let Some(reader) = &self.reader else { return };
         // Read on release: the hotkey's own modifiers would otherwise alter the simulated copy.
         if Some(event.id) == self.read_id && event.state == HotKeyState::Released {
-            reader.read_selection(false);
+            reader.read_selection(false, true);
         } else if Some(event.id) == self.save_id && event.state == HotKeyState::Released {
-            reader.read_selection(true);
+            reader.read_selection(true, true);
         } else if Some(event.id) == self.pause_id && event.state == HotKeyState::Pressed {
             self.toggle_pause();
         } else if Some(event.id) == self.stop_id && event.state == HotKeyState::Pressed {
@@ -537,12 +566,12 @@ impl App {
         match action {
             Action::Read => {
                 if let Some(reader) = &self.reader {
-                    reader.read_selection(false);
+                    reader.read_selection(false, false);
                 }
             }
             Action::ReadAndSave => {
                 if let Some(reader) = &self.reader {
-                    reader.read_selection(true);
+                    reader.read_selection(true, false);
                 }
             }
             Action::ToggleRecording => {
@@ -573,6 +602,24 @@ impl App {
             Action::AddVoice => self.add_voice(),
             Action::RenameVoice(voice) => self.rename_voice(&voice),
             Action::OpenVoicesFolder => open_file(&self.paths.voices_dir),
+            Action::ToggleWindowVoices => {
+                self.edit_window_voices(|config| config.enabled = !config.enabled);
+                if self.config.window_voices.enabled
+                    && let Some(reader) = &self.reader
+                {
+                    reader.prepare_window_voices();
+                }
+            }
+            Action::SetWindowVoice(rank, voice) => {
+                self.edit_window_voices(|config| config.set_voice(rank, voice.clone()));
+                if let Some(reader) = &self.reader {
+                    reader.prepare_window_voices();
+                }
+                if voice.is_some() {
+                    self.preview_voice(voice.as_deref());
+                }
+            }
+            Action::ForgetWindows => self.edit_window_voices(|config| config.assigned.clear()),
             Action::SetSpeed(speed) => self.set_speed(speed),
             Action::SetLanguage(language) => self.set_language(language),
             Action::Preview => self.preview(),
@@ -663,6 +710,7 @@ impl App {
                 "Bonjour ! La langue du texte est maintenant reconnue automatiquement.\n\
                  And when the text is written in English, it is read in English."
                     .to_string(),
+                None,
             ),
             _ => self.preview(),
         }
@@ -670,10 +718,15 @@ impl App {
 
     /// A sample sentence with the current voice and speed, in the reading language.
     fn preview(&self) {
+        self.preview_voice(None);
+    }
+
+    /// A sample sentence with `voice` (else the current one), in the reading language.
+    fn preview_voice(&self, voice: Option<&str>) {
         let Some(reader) = &self.reader else { return };
         let speed = self.config.playback.speed;
         let normal = (speed - 1.0).abs() < 1e-3;
-        let voice = voices::label_of(&self.config.pocket.voice);
+        let label = voices::label_of(voice.unwrap_or(&self.config.pocket.voice));
         let setting = &self.config.pocket.language;
         let text = if setting == language::AUTO || language::base(setting) == "french" {
             let pace = if normal {
@@ -681,12 +734,28 @@ impl App {
             } else {
                 format!("à la vitesse {} fois", tray::speed_label(speed, UiLanguage::French).trim_end_matches('×'))
             };
-            format!("Bonjour ! Voici la voix {voice}, {pace}.")
+            format!("Bonjour ! Voici la voix {label}, {pace}.")
         } else {
             let pace = if normal { "at normal speed".to_string() } else { format!("at {speed} times the normal speed") };
-            format!("Hello! This is the voice {voice}, {pace}.")
+            format!("Hello! This is the voice {label}, {pace}.")
         };
-        reader.speak(text);
+        reader.speak(text, voice.map(str::to_string));
+    }
+
+    /// Changes the voices per window, for the reader and in the config file.
+    fn edit_window_voices(&mut self, edit: impl FnOnce(&mut config::WindowVoicesConfig)) {
+        // On the shared copy: the reader may have just given a voice to a new window.
+        let updated = {
+            let mut shared = self.window_voices.lock().unwrap_or_else(|e| e.into_inner());
+            edit(&mut shared);
+            shared.clone()
+        };
+        tracing::info!(enabled = updated.enabled, voices = ?updated.voices, windows = updated.assigned.len(), "voices per window changed");
+        self.config.window_voices = updated;
+        if let Err(e) = config::save_window_voices(&self.paths, &self.config.window_voices) {
+            tracing::error!("{e:#}");
+        }
+        self.refresh_tray();
     }
 
     fn add_voice(&mut self) {
@@ -765,8 +834,21 @@ impl App {
     }
 
     fn on_status(&mut self, status: Status) {
-        // Recording outcomes are events, not reader states.
+        // Recording outcomes and voice assignments are events, not reader states.
         match status {
+            Status::WindowAssigned { key, rank } => {
+                self.config.window_voices = self.window_voices.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if let Err(e) = config::save(&self.paths, |doc| {
+                    if let Some(assigned) = config::window_assignments(doc) {
+                        assigned.insert(&key, toml_edit::value(rank as i64));
+                    }
+                }) {
+                    tracing::error!("{e:#}");
+                }
+                // The count of known windows, in the menu.
+                self.refresh_tray();
+                return;
+            }
             Status::Saved(path) => {
                 self.last_recording = Some(path);
                 self.refresh_tray();
@@ -810,6 +892,7 @@ impl App {
         *self.language.lock().unwrap_or_else(|e| e.into_inner()) = self.config.pocket.language.clone();
         *self.dictation_options.lock().unwrap_or_else(|e| e.into_inner()) = dictation_options(&self.config);
         *self.recording.lock().unwrap_or_else(|e| e.into_inner()) = self.config.recording.clone();
+        *self.window_voices.lock().unwrap_or_else(|e| e.into_inner()) = self.config.window_voices.clone();
         self.user_voices = voices::user_voices(&self.paths);
         self.register_hotkeys();
         self.restart_reader();

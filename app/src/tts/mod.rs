@@ -4,6 +4,8 @@ mod install;
 mod pocket;
 mod wav;
 
+pub use pocket::prepare_voice;
+
 use std::collections::HashMap;
 
 use anyhow::{Result, bail};
@@ -24,10 +26,12 @@ pub trait TtsEngine: Send {
     fn is_ready(&self) -> bool;
 
     /// Streams the audio of `text` to `on_audio` as it is generated. Returns early, without
-    /// error, as soon as `is_cancelled` returns true.
+    /// error, as soon as `is_cancelled` returns true. `voice`: a voice as in the config, to
+    /// read with instead of the configured one.
     fn synthesize(
         &mut self,
         text: &str,
+        voice: Option<&str>,
         is_cancelled: &dyn Fn() -> bool,
         on_audio: &mut dyn FnMut(AudioChunk),
     ) -> Result<()>;

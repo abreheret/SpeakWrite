@@ -7,8 +7,30 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+/// The `[window_voices]` section, also appended to files written before it existed.
+macro_rules! window_voices_section {
+    () => {
+        r#"
+[window_voices]
+# Une voix par fenêtre : la touche de lecture choisit la voix d'après la fenêtre au premier
+# plan, pour reconnaître à l'oreille quel fil est lu. Se règle aussi dans le menu de l'icône.
+# La lecture depuis le menu et les exemples gardent la voix de [pocket].
+enabled = false
+# Les voix, dans l'ordre : chaque nouvelle fenêtre prend la voix la moins utilisée, la
+# première en cas d'égalité. Au-delà de la dernière, les voix reprennent en boucle.
+# Même syntaxe que la voix de [pocket] : voix fournie ou enregistrement à cloner.
+voices = ["estelle", "charles", "cosette", "marius"]
+
+# Rempli par l'app : fenêtre -> rang de sa voix dans `voices` (0 pour la première).
+# Se corrige à la main ; vider la section réattribue les voix.
+[window_voices.assigned]
+"#
+    };
+}
+
 /// Written on first launch; also the source of the defaults.
-const DEFAULT_CONFIG: &str = r#"# Configuration de SpeakWrite.
+const DEFAULT_CONFIG: &str = concat!(
+    r#"# Configuration de SpeakWrite.
 # Après modification : menu de l'icône > « Recharger la configuration ».
 
 [interface]
@@ -91,7 +113,9 @@ binary = ""
 # Remplacements mot à mot avant la synthèse des textes en français (sensibles à la casse).
 # Kyutai = "kiou-taï"
 # OTAN = "otane"
-"#;
+"#,
+    window_voices_section!()
+);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -105,6 +129,7 @@ pub struct Config {
     pub pocket: PocketConfig,
     #[serde(default)]
     pub pronunciation: BTreeMap<String, String>,
+    pub window_voices: WindowVoicesConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,6 +244,43 @@ impl InsertMode {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct WindowVoicesConfig {
+    pub enabled: bool,
+    /// Config values of voices, as `PocketConfig::voice`; never empty strings.
+    pub voices: Vec<String>,
+    /// Window key -> rank in `voices`.
+    #[serde(default)]
+    pub assigned: BTreeMap<String, usize>,
+}
+
+impl WindowVoicesConfig {
+    /// Puts `voice` at `rank`, or after the last voice when `rank` is past the end. `None`
+    /// removes the voice at `rank`: its windows get a voice again at their next reading, the
+    /// other windows keep theirs.
+    pub fn set_voice(&mut self, rank: usize, voice: Option<String>) {
+        match voice {
+            Some(voice) if rank < self.voices.len() => self.voices[rank] = voice,
+            Some(voice) => self.voices.push(voice),
+            None if rank < self.voices.len() => {
+                self.voices.remove(rank);
+                self.assigned.retain(|_, assigned| *assigned != rank);
+                for assigned in self.assigned.values_mut() {
+                    if *assigned > rank {
+                        *assigned -= 1;
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The list as stored in the config file.
+    pub fn voices_value(&self) -> toml_edit::Item {
+        toml_edit::value(toml_edit::Array::from_iter(self.voices.iter().map(String::as_str)))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct TtsConfig {
     pub engine: String,
 }
@@ -277,6 +339,16 @@ impl Config {
             text = std::fs::read_to_string(file)?;
             user = toml::from_str(&text)?;
         }
+        if !user.contains_key("window_voices") {
+            // Files from before voices per window: add the section, with its comments.
+            tracing::info!("config: adding the [window_voices] section");
+            let separator = if text.ends_with('\n') { "" } else { "\n" };
+            text = format!("{text}{separator}{}", window_voices_section!());
+            let staging = file.with_extension("toml.tmp");
+            std::fs::write(&staging, &text).with_context(|| format!("cannot write {}", staging.display()))?;
+            std::fs::rename(&staging, file).with_context(|| format!("cannot update {}", file.display()))?;
+            user = toml::from_str(&text)?;
+        }
         // Missing sections or keys fall back to the defaults.
         let mut merged: toml::Table = toml::from_str(DEFAULT_CONFIG)?;
         merge_tables(&mut merged, user);
@@ -290,6 +362,7 @@ impl Config {
             config.playback.speed = speed.clamp(min, max);
         }
         config.pocket.check_languages();
+        config.window_voices.voices.retain(|voice| !voice.trim().is_empty());
         Ok(config)
     }
 }
@@ -334,15 +407,19 @@ impl PocketConfig {
         if crate::voices::is_builtin(voice) {
             return Ok(Some(voice.into()));
         }
-        let path = Path::new(voice);
-        let path = if path.is_absolute() { path.to_path_buf() } else { paths.config_dir.join(path) };
-        if !path.is_file() {
-            bail!("voice file not found: {}", path.display());
-        }
-        // Long or noisy recordings are reduced to the best 25 s of speech (cached).
-        let prepared = crate::voiceprep::prepared_voice(&path, &paths.voice_cache_dir)?;
-        Ok(Some(prepared.into_os_string()))
+        Ok(Some(prepared_voice_file(paths, voice)?.into_os_string()))
     }
+}
+
+/// The file to clone for a voice that is not built in: an exported voice as is, a recording
+/// reduced to the best 25 s of speech (cached). Relative paths start at the config directory.
+pub fn prepared_voice_file(paths: &Paths, voice: &str) -> Result<PathBuf> {
+    let path = Path::new(voice.trim());
+    let path = if path.is_absolute() { path.to_path_buf() } else { paths.config_dir.join(path) };
+    if !path.is_file() {
+        bail!("voice file not found: {}", path.display());
+    }
+    crate::voiceprep::prepared_voice(&path, &paths.voice_cache_dir)
 }
 
 /// Changes settings in the config file, keeping the user's comments and layout.
@@ -357,6 +434,32 @@ pub fn save(paths: &Paths, edit: impl FnOnce(&mut toml_edit::DocumentMut)) -> Re
     std::fs::write(&staging, document.to_string())
         .with_context(|| format!("cannot write {}", staging.display()))?;
     std::fs::rename(&staging, file).with_context(|| format!("cannot update {}", file.display()))
+}
+
+/// Stores the voices per window in the config file, keeping its comments.
+pub fn save_window_voices(paths: &Paths, config: &WindowVoicesConfig) -> Result<()> {
+    save(paths, |doc| {
+        let Some(section) = window_voices_section(doc) else { return };
+        section.insert("enabled", toml_edit::value(config.enabled));
+        section.insert("voices", config.voices_value());
+        if let Some(assigned) = window_assignments(doc) {
+            assigned.clear();
+            for (key, &rank) in &config.assigned {
+                assigned.insert(key, toml_edit::value(rank as i64));
+            }
+        }
+    })
+}
+
+/// The `[window_voices]` section of the config file, created when missing (as a table:
+/// indexing would create an inline one).
+fn window_voices_section(doc: &mut toml_edit::DocumentMut) -> Option<&mut dyn toml_edit::TableLike> {
+    doc.entry("window_voices").or_insert(toml_edit::table()).as_table_like_mut()
+}
+
+/// The `[window_voices.assigned]` table of the config file, created when missing.
+pub fn window_assignments(doc: &mut toml_edit::DocumentMut) -> Option<&mut dyn toml_edit::TableLike> {
+    window_voices_section(doc)?.entry("assigned").or_insert(toml_edit::table()).as_table_like_mut()
 }
 
 /// Speeds are stored with two decimals: 1.1, not 1.100000023841858.
@@ -490,6 +593,54 @@ mod tests {
         merge_tables(&mut merged, user);
         let config: Config = toml::Value::Table(merged).try_into().unwrap();
         assert_eq!(config.interface.language, UiLanguage::English);
+    }
+
+    #[test]
+    fn window_voices_section() {
+        let config = Config::default();
+        assert!(!config.window_voices.enabled);
+        assert_eq!(config.window_voices.voices, ["estelle", "charles", "cosette", "marius"]);
+        assert!(config.window_voices.assigned.is_empty());
+
+        // Appended to an older file, then filled by the app.
+        let old = "[playback]\nspeed = 1.0\n";
+        let text = format!("{old}{}", window_voices_section!());
+        let mut document: toml_edit::DocumentMut = text.parse().unwrap();
+        document["window_voices"]["enabled"] = toml_edit::value(true);
+        window_assignments(&mut document).unwrap().insert("Terminal — ✳ Fil \"A\"", toml_edit::value(1));
+        let text = document.to_string();
+        assert!(text.contains("# Une voix par fenêtre"));
+        assert!(text.contains("[window_voices.assigned]\n'Terminal — ✳ Fil \"A\"' = 1\n"), "{text}");
+        let mut merged: toml::Table = toml::from_str(DEFAULT_CONFIG).unwrap();
+        merge_tables(&mut merged, toml::from_str(&text).unwrap());
+        let config: Config = toml::Value::Table(merged).try_into().unwrap();
+        assert!(config.window_voices.enabled);
+        assert_eq!(config.window_voices.assigned["Terminal — ✳ Fil \"A\""], 1);
+    }
+
+    #[test]
+    fn window_voices_removed_keep_the_other_windows() {
+        let mut config = Config::default().window_voices;
+        config.assigned = BTreeMap::from([("A".into(), 0), ("B".into(), 1), ("C".into(), 2), ("D".into(), 3)]);
+        config.set_voice(1, None);
+        assert_eq!(config.voices, ["estelle", "cosette", "marius"]);
+        assert_eq!(config.assigned, BTreeMap::from([("A".into(), 0), ("C".into(), 1), ("D".into(), 2)]));
+        config.set_voice(0, Some("voices/moi.wav".into()));
+        config.set_voice(9, Some("jean".into()));
+        assert_eq!(config.voices, ["voices/moi.wav", "cosette", "marius", "jean"]);
+        config.set_voice(9, None);
+        assert_eq!(config.voices.len(), 4);
+    }
+
+    #[test]
+    fn window_assignments_without_the_section() {
+        let mut document: toml_edit::DocumentMut = "[playback]\nspeed = 1.0\n".parse().unwrap();
+        window_assignments(&mut document).unwrap().insert("Notes", toml_edit::value(2));
+        let text = document.to_string();
+        assert!(text.contains("[window_voices.assigned]\nNotes = 2\n"), "{text}");
+        window_assignments(&mut document).unwrap().clear();
+        let user: toml::Table = toml::from_str(&document.to_string()).unwrap();
+        assert!(user["window_voices"]["assigned"].as_table().unwrap().is_empty());
     }
 
     #[test]

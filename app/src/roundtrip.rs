@@ -212,7 +212,7 @@ impl Bench {
             }
             let text = self.normalizer.normalize(&segment.text, &segment.language);
             let engine = self.engines.get(&segment.language).expect("started above");
-            engine.synthesize(&text, &|| false, &mut |chunk| {
+            engine.synthesize(&text, None, &|| false, &mut |chunk| {
                 rate = chunk.sample_rate;
                 let channels = chunk.channels.max(1) as usize;
                 audio.extend(chunk.samples.chunks(channels).map(|frame| frame.iter().sum::<f32>() / channels as f32));

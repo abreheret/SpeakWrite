@@ -7,7 +7,7 @@ use anyhow::Result;
 use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use crate::config::{DictationConfig, HotkeysConfig, InsertMode, RecordingConfig, UiLanguage};
+use crate::config::{DictationConfig, HotkeysConfig, InsertMode, RecordingConfig, UiLanguage, WindowVoicesConfig};
 use crate::dictation::DictationStatus;
 use crate::language;
 use crate::reader::Status;
@@ -23,6 +23,11 @@ pub enum Action {
     /// Config value of the user voice to rename ("voices/ma_voix.wav").
     RenameVoice(String),
     OpenVoicesFolder,
+    ToggleWindowVoices,
+    /// Rank in the list of voices per window, and the voice to put there (`None` removes it).
+    SetWindowVoice(usize, Option<String>),
+    /// Forgets which window has which voice.
+    ForgetWindows,
     SetSpeed(f32),
     /// `language::AUTO` or a model name.
     SetLanguage(String),
@@ -51,6 +56,7 @@ pub struct MenuState<'a> {
     /// Config value of the current voice ("" for the default).
     pub voice: &'a str,
     pub user_voices: &'a [VoiceEntry],
+    pub window_voices: &'a WindowVoicesConfig,
     /// Reading language setting: `language::AUTO` or a model name.
     pub language: &'a str,
     pub auto_languages: &'a [String],
@@ -65,6 +71,9 @@ pub struct MenuState<'a> {
 }
 
 pub const SPEEDS: [f32; 11] = [0.8, 0.9, 1.0, 1.1, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0];
+
+/// Voices per window offered by the menu; the config file takes more.
+const WINDOW_VOICE_SLOTS: usize = 4;
 
 /// "1,25×" in French (decimal comma), "1.25×" in English.
 pub fn speed_label(speed: f32, ui: UiLanguage) -> String {
@@ -117,13 +126,15 @@ impl Tray {
             (Status::Error(_), _) | (_, DictationStatus::Error(_)) => COLOR_ERROR,
             (Status::Reading, _) => COLOR_READING,
             (Status::Starting, _) => COLOR_STARTING,
-            (Status::Ready | Status::Saved(_) | Status::SaveFailed(_), _) => COLOR_READY,
+            (Status::Ready | Status::Saved(_) | Status::SaveFailed(_) | Status::WindowAssigned { .. }, _) => {
+                COLOR_READY
+            }
         };
         let t = |french: &'static str, english: &'static str| state.ui.pick(french, english);
         let (hotkeys, hold) = (state.hotkeys, &state.dictation.hotkey);
         let reading_line = match reading {
             Status::Starting => t("Lecture : démarrage…", "Reading: starting…").to_string(),
-            Status::Ready | Status::Saved(_) | Status::SaveFailed(_) => match state.ui {
+            Status::Ready | Status::Saved(_) | Status::SaveFailed(_) | Status::WindowAssigned { .. } => match state.ui {
                 UiLanguage::French => format!("Lecture : {} (pause {})", hotkeys.read, hotkeys.pause),
                 UiLanguage::English => format!("Reading: {} (pause {})", hotkeys.read, hotkeys.pause),
             },
@@ -205,6 +216,8 @@ fn build_menu(state: &MenuState) -> Result<(Menu, HashMap<MenuId, Action>)> {
         voice_menu.append(&rename_menu)?;
     }
     voice_menu.append(&b.item(t("Ouvrir le dossier des voix", "Open the voices folder"), Action::OpenVoicesFolder))?;
+
+    let window_menu = window_voices_menu(&mut b, state)?;
 
     // Reading language: detected among the configured ones, or fixed.
     // French writes language names in lower case inside a sentence, English does not.
@@ -324,6 +337,7 @@ fn build_menu(state: &MenuState) -> Result<(Menu, HashMap<MenuId, Action>)> {
         )),
         Box::new(separator()),
         Box::new(voice_menu),
+        Box::new(window_menu),
         Box::new(language_menu),
         Box::new(speed_menu),
         Box::new(b.item(t("Écouter un exemple", "Play a sample"), Action::Preview)),
@@ -349,6 +363,69 @@ fn build_menu(state: &MenuState) -> Result<(Menu, HashMap<MenuId, Action>)> {
         menu.append(item.as_ref())?;
     }
     Ok((menu, b.actions))
+}
+
+/// Voices per window: on or off, the voice of each rank, forgetting the windows.
+fn window_voices_menu(b: &mut Builder, state: &MenuState) -> Result<Submenu> {
+    let ui = state.ui;
+    let t = |french: &'static str, english: &'static str| ui.pick(french, english);
+    let config = state.window_voices;
+    let menu = Submenu::new(
+        if config.enabled {
+            t("Une voix par fenêtre : activée", "One voice per window: on")
+        } else {
+            t("Une voix par fenêtre", "One voice per window")
+        },
+        true,
+    );
+    menu.append(&b.check(
+        match ui {
+            UiLanguage::French => format!("Activer : {} lit avec la voix de la fenêtre", state.hotkeys.read),
+            UiLanguage::English => format!("On: {} reads with the window's voice", state.hotkeys.read),
+        },
+        config.enabled,
+        Action::ToggleWindowVoices,
+    ))?;
+    menu.append(&PredefinedMenuItem::separator())?;
+
+    let count = config.voices.len();
+    for slot in 0..(count + 1).min(WINDOW_VOICE_SLOTS).max(count) {
+        let current = config.voices.get(slot).map(String::as_str);
+        let label = current.map_or_else(|| t("aucune", "none").to_string(), voices::label_of);
+        let slot_menu = Submenu::new(format!("{} {}{} {label}", t("Voix", "Voice"), slot + 1, t(" :", ":")), true);
+        for voice in state.user_voices {
+            let checked = current == Some(voice.value.as_str());
+            slot_menu.append(&b.check(&voice.label, checked, Action::SetWindowVoice(slot, Some(voice.value.clone()))))?;
+        }
+        if !state.user_voices.is_empty() {
+            slot_menu.append(&PredefinedMenuItem::separator())?;
+        }
+        let builtin_menu = Submenu::new(t("Voix fournies par Kyutai", "Voices provided by Kyutai"), true);
+        for voice in voices::builtin_voices() {
+            let checked = current == Some(voice.value.as_str());
+            builtin_menu.append(&b.check(&voice.label, checked, Action::SetWindowVoice(slot, Some(voice.value))))?;
+        }
+        slot_menu.append(&builtin_menu)?;
+        // At least one voice stays: without, the feature would do nothing.
+        if current.is_some() && count > 1 {
+            slot_menu.append(&PredefinedMenuItem::separator())?;
+            slot_menu.append(&b.item(t("Retirer de la liste", "Remove from the list"), Action::SetWindowVoice(slot, None)))?;
+        }
+        menu.append(&slot_menu)?;
+    }
+
+    menu.append(&PredefinedMenuItem::separator())?;
+    let known = config.assigned.len();
+    let forget = b.item(
+        match ui {
+            UiLanguage::French => format!("Oublier les fenêtres connues ({known})"),
+            UiLanguage::English => format!("Forget the known windows ({known})"),
+        },
+        Action::ForgetWindows,
+    );
+    forget.set_enabled(known > 0);
+    menu.append(&forget)?;
+    Ok(menu)
 }
 
 const COLOR_STARTING: [u8; 3] = [120, 120, 130];

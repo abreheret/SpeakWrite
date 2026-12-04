@@ -74,6 +74,7 @@ Layout of `app/src`:
 | `inject.rs` | Writing into the focused field: Unicode keystrokes, or paste with clipboard restore |
 | `process.rs` | The voice server dies with the app, even on a crash (Windows job object, Linux `PR_SET_PDEATHSIG`) |
 | `autostart.rs` | Start at login: `Run` registry value (Windows), LaunchAgent (macOS), XDG autostart file (Linux). The entry is the setting |
+| `window.rs` | One voice per window: foreground window (NSWorkspace + Accessibility on macOS, Win32 on Windows), key that stays the same while titles move, voice assignment |
 | `config.rs` | Commented TOML file, standard per-OS locations, migration of older files |
 | `roundtrip.rs` | TTS → STT check over a sentence corpus (`app/corpus/roundtrip.txt`): each sentence is read, heard back by the dictation model and compared |
 
@@ -142,6 +143,7 @@ The **tray menu** covers everything, without editing the configuration file:
   - "Open the voices folder".
 
   Switching voices restarts the engines (about 3 s), then plays a sample.
+- **One voice per window**: F9 reads with the voice of the foreground window, to tell by ear which thread is read. 3 or 4 voices in a fixed order, each picked among the same voices, with a sample. Each new window takes the next voice, then keeps it. "Forget the known windows" assigns the voices again. Reading from the menu keeps the main voice. See [docs/voice-per-window.md](docs/voice-per-window.md) (in French).
 - **Language**: automatic (French and English, line by line), or always one language. Applied at once, with a sample.
 - **Speed**: from 0.8× to 2×, applied at once, with a sample.
 - **MP3 recording**:
@@ -173,7 +175,8 @@ The file is commented. It sets:
 - MP3 recording (`[recording]`: on/off, folder, bitrate from 32 to 160 kbit/s);
 - dictation (`[dictation]`: key, insertion mode, device, model);
 - the reading language (`[pocket] language`: `"auto"` or a fixed language) and the languages detected in `"auto"` mode (`auto_languages`, French and English by default; also German, Spanish, Italian, Portuguese and Dutch). Each language runs its own model, 0.5 to 0.8 GB of memory;
-- the voice.
+- the voice;
+- one voice per window (`[window_voices]`: on/off, the list of voices, and `assigned`, the voice of each known window, filled in by the app).
 
 It also holds the pronunciation dictionary, in the `[pronunciation]` section, applied to French texts.
 
@@ -194,6 +197,8 @@ speakwrite --roundtrip corpus.txt                        # same with your own co
 SPEAKWRITE_ROUNDTRIP_WAV=dir speakwrite --roundtrip      # also saves the audio of failed sentences
 SPEAKWRITE_SAY_WAV=out.wav speakwrite --say "..."        # also saves the received audio (WAV)
 SPEAKWRITE_SAY_MP3=out.mp3 speakwrite --say "..."        # same, as MP3
+SPEAKWRITE_SAY_VOICE=charles speakwrite --say "..."      # reads with another voice, as voices per window do
+speakwrite --window                                      # prints the foreground window and its key, every 2 s
 SPEAKWRITE_LOG=debug speakwrite                          # verbose logs
 ```
 
@@ -289,7 +294,7 @@ French voices (`--voice`, paths relative to the [`kyutai/tts-voices`](https://hu
    - ✅ upgrade to the latest crates (Rust 1.92; candle stays on 0.9 for moshi, hf-hub on 0.4);
    - tests on Linux and macOS;
    - ✅ per-OS packages: MSI (Windows), DMG (macOS), archive (Linux), attached to each release.
-6. 💡 **One voice per window**: F9 picks the voice from the foreground window, among 3 or 4 voices chosen by the user, to tell several threads apart by ear. See [docs/voice-per-window.md](docs/voice-per-window.md) (in French).
+6. 🚧 **One voice per window**: F9 picks the voice from the foreground window, among 3 or 4 voices chosen by the user, to tell several threads apart by ear. macOS: done; Windows: written, not tested yet; Linux: to do. See [docs/voice-per-window.md](docs/voice-per-window.md) (in French).
 
 ## Development
 
